@@ -100,6 +100,10 @@ class InviteCandidateView(APIView):
         start_date = request.data.get('start_date')
         start_time = request.data.get('start_time')
 
+        from ai_engine.services.groq_service import GroqAIService
+        raw_interview_type = request.data.get('interview_type', 'technical')
+        interview_type = GroqAIService.normalize_interview_type(raw_interview_type)
+
         interview = Interview.objects.create(
             job=job,
             candidate=user,
@@ -111,6 +115,7 @@ class InviteCandidateView(APIView):
             skills=skills,
             highlights=highlights,
             num_questions=question_count,
+            interview_type=interview_type,
             start_date=start_date,
             start_time=start_time,
             ats_score=ats_score
@@ -338,8 +343,22 @@ class StartInterviewView(APIView):
 
             # 2. Generate first question if bank is empty
             if not interview.question_bank:
-                first_q = ai_service.generate_next_question(interview)
-                interview.question_bank = [{"text": first_q, "index": 0}]
+                q_type, iceberg_layer = ai_service.get_question_plan(
+                    interview.interview_type,
+                    0,
+                    interview.num_questions,
+                )
+                first_q = ai_service.generate_next_question(
+                    interview,
+                    question_type=q_type,
+                    iceberg_layer=iceberg_layer,
+                )
+                interview.question_bank = [{
+                    "text": first_q,
+                    "index": 0,
+                    "type": q_type,
+                    "iceberg_layer": iceberg_layer["key"] if iceberg_layer else None,
+                }]
                 interview.status = 'in_progress'
                 interview.save()
                 
@@ -364,7 +383,8 @@ class StartInterviewView(APIView):
                 "candidate_name": interview.candidate_name or interview.candidate.email,
                 "job_title": interview.job.title,
                 "status": interview.status,
-                "num_questions": interview.num_questions
+                "num_questions": interview.num_questions,
+                "interview_type": interview.interview_type
             }, status=status.HTTP_200_OK)
 
         except Interview.DoesNotExist:
@@ -388,28 +408,11 @@ def generate_interview_report(interview):
         else:
             responses_text = "\n".join([f"Q: {r.question_text}\nA: {r.answer_text}\nScore: {r.relevance_score+r.accuracy_score+r.clarity_score}/300" for r in responses])
         
-        report_prompt = f"""
-You are a Senior Talent Acquisition Lead. Summarize this technical interview.
-Job Description: {interview.job.description[:500]}
-Responses:
-{responses_text}{status_note}
-
-Provide:
-1. Overall Score (0-100)
-2. Overall Summary (brief 2-3 sentence overview of the performance)
-3. Strengths
-4. Weaknesses
-5. Recommendation (Hire/Reject/Maybe)
-
-Return ONLY a JSON object:
-{{
-    "overall_score": 85,
-    "overall_summary": "A brief overview...",
-    "strengths": "List strengths",
-    "weaknesses": "List weaknesses",
-    "recommendation": "Hire"
-}}
-"""
+        report_prompt = ai_service.build_report_prompt(
+            interview,
+            responses_text=responses_text,
+            status_note=status_note,
+        )
         report_data = ai_service._chat_json(report_prompt)
         report_obj = Report.objects.create(
             interview=interview,
@@ -495,9 +498,26 @@ class SubmitAnswerView(APIView):
             evaluation = {}
             next_q_text = None
 
+            curr_q_type, curr_iceberg_layer = ai_service.get_question_plan(
+                interview.interview_type,
+                question_index,
+                interview.num_questions,
+            )
+            next_q_type, next_iceberg_layer = ai_service.get_question_plan(
+                interview.interview_type,
+                next_index,
+                interview.num_questions,
+            )
+
             # Run evaluation and next question generation concurrently to save time
             with concurrent.futures.ThreadPoolExecutor() as executor:
-                future_eval = executor.submit(ai_service.evaluate_answer, question_text, answer_text)
+                future_eval = executor.submit(
+                    ai_service.evaluate_answer,
+                    question_text,
+                    answer_text,
+                    question_type=curr_q_type,
+                    iceberg_layer=curr_iceberg_layer,
+                )
                 
                 # We only need a next question if we are not at the end of the interview
                 future_next_q = None
@@ -506,7 +526,9 @@ class SubmitAnswerView(APIView):
                         ai_service.generate_next_question, 
                         interview, 
                         previous_answer=answer_text, 
-                        previous_score=None # Pass None for now since evaluation is running in parallel
+                        previous_score=None, # Pass None for now since evaluation is running in parallel
+                        question_type=next_q_type,
+                        iceberg_layer=next_iceberg_layer,
                     )
                 
                 try:
@@ -557,7 +579,12 @@ class SubmitAnswerView(APIView):
             # 3. Handle next question or completion
             if next_index < interview.num_questions and not force_finish:
                 # Update question bank
-                interview.question_bank.append({"text": next_q_text, "index": next_index})
+                interview.question_bank.append({
+                    "text": next_q_text,
+                    "index": next_index,
+                    "type": next_q_type,
+                    "iceberg_layer": next_iceberg_layer["key"] if next_iceberg_layer else None,
+                })
                 interview.save()
                 
                 # Broadcast Next Question to Live Monitoring
@@ -718,7 +745,7 @@ class InterviewSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Interview
-        fields = ['id', 'job_title', 'candidate_email', 'candidate_name', 'status', 'created_at', 'link1_expiry', 'skills', 'highlights', 'resume_text', 'ats_score']
+        fields = ['id', 'job_title', 'candidate_email', 'candidate_name', 'status', 'interview_type', 'created_at', 'link1_expiry', 'skills', 'highlights', 'resume_text', 'ats_score']
         read_only_fields = ['id', 'job_title', 'candidate_email', 'candidate_name', 'created_at', 'link1_expiry']
 
 class InterviewViewSet(viewsets.ModelViewSet):

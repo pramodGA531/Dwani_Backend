@@ -541,9 +541,6 @@ class STTConsumer(AsyncWebsocketConsumer):
         as an inline blob part.  The model returns the transcription text.
         """
         try:
-            import urllib.request
-            import urllib.error
-
             if len(self.audio_buffer) == 0:
                 return ""
 
@@ -588,18 +585,28 @@ class STTConsumer(AsyncWebsocketConsumer):
                     "responseModalities": ["TEXT"]
                 }
             }
-            body = json.dumps(payload).encode("utf-8")
 
             # ── Fire the request in a thread (blocking I/O) ───────────────────
             def _do_request():
-                req = urllib.request.Request(
-                    url,
-                    data=body,
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    return json.loads(resp.read().decode("utf-8"))
+                import requests as _requests
+                last_err = None
+                for attempt in range(2):
+                    try:
+                        resp = _requests.post(
+                            url,
+                            json=payload,
+                            headers={"Content-Type": "application/json"},
+                            timeout=(15, 90),
+                        )
+                        resp.raise_for_status()
+                        return resp.json()
+                    except (_requests.exceptions.Timeout, _requests.exceptions.ConnectionError) as err:
+                        last_err = err
+                        if attempt == 0:
+                            print(f"[STT] Gemini REST attempt 1 timed out/failed ({err}), retrying...")
+                            continue
+                        raise
+                raise last_err
 
             result = await asyncio.to_thread(_do_request)
 

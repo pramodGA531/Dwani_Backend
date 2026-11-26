@@ -9,6 +9,80 @@ class GroqAIService:
     Drop-in replacement for GeminiExtractionService.
     """
 
+    ICEBERG_COMPETENCY_LAYERS = [
+        {
+            "key": "self_image",
+            "label": "Self-Image",
+            "focus": "how the candidate perceives their own identity, strengths, limitations, confidence, and response to failure or critical feedback",
+        },
+        {
+            "key": "social_role",
+            "label": "Social Role",
+            "focus": "how the candidate sees their role in a team, collaboration, leadership, ownership, and handling interpersonal or technical disagreements",
+        },
+        {
+            "key": "traits",
+            "label": "Traits",
+            "focus": "consistent behavioral patterns such as adaptability, resilience under pressure, accountability, curiosity, and composure during ambiguity",
+        },
+        {
+            "key": "motives",
+            "label": "Motives",
+            "focus": "underlying intrinsic drivers such as achievement, impact, integrity, continuous learning, and commitment to quality",
+        },
+    ]
+
+    @classmethod
+    def normalize_interview_type(cls, raw_type: str) -> str:
+        """Normalize incoming interview_type values to one of the 3 canonical modes."""
+        val = (raw_type or "technical").strip().lower()
+        mapping = {
+            "technical": "technical",
+            "technical interview": "technical",
+            "purely technical": "technical",
+            "technical_psychometric": "technical_psychometric",
+            "technical + psychometric": "technical_psychometric",
+            "psychometric": "psychometric",
+            "purely psychometric": "psychometric",
+            "behavioral round": "psychometric",
+        }
+        return mapping.get(val, "technical")
+
+    @classmethod
+    def get_question_plan(cls, interview_type: str, question_index: int, total_questions: int) -> tuple:
+        """
+        Return (question_type, iceberg_layer_dict_or_None) for a given question_index.
+        Enforces:
+          - 'technical': 100% technical
+          - 'technical_psychometric': 70% technical / 30% psychometric (Iceberg Model, tech-situational)
+          - 'psychometric': 100% psychometric (Iceberg Model, zero technical assessment)
+        """
+        mode = cls.normalize_interview_type(interview_type)
+        total = max(1, int(total_questions or 5))
+        idx = max(0, int(question_index or 0))
+        layers = cls.ICEBERG_COMPETENCY_LAYERS
+
+        if mode == "psychometric":
+            return ("psychometric", layers[idx % len(layers)])
+
+        if mode == "technical_psychometric":
+            if total == 1:
+                return ("technical", None)
+            psych_count = max(1, round(total * 0.3))
+            # Distribute psychometric slots evenly across the interview (e.g. indices near 30%, 60%, 90%)
+            psych_indices = set()
+            for k in range(1, psych_count + 1):
+                slot = min(total - 1, max(0, round(k * total / (psych_count + 1))))
+                while slot in psych_indices and slot + 1 < total:
+                    slot += 1
+                psych_indices.add(slot)
+            if idx in psych_indices:
+                psych_order = sorted(psych_indices).index(idx)
+                return ("psychometric", layers[psych_order % len(layers)])
+            return ("technical", None)
+
+        return ("technical", None)
+
     def __init__(self):
         self.client = Groq(api_key=config('GROQ_API_KEY'))
         self.model = config('GROQ_MODEL', default='openai/gpt-oss-20b')
@@ -126,12 +200,29 @@ Return ONLY a valid JSON object with this structure:
                 },
             }
 
-    def evaluate_answer(self, question_text: str, answer_text: str) -> dict:
+    def evaluate_answer(self, question_text: str, answer_text: str, question_type: str = 'technical', iceberg_layer: dict = None) -> dict:
         """
         Evaluates a candidate's answer and returns scoring dimensions.
+        Adapts the evaluation rubric for psychometric (Iceberg Competency Model) vs technical questions.
         """
         safe_question = question_text[:2000] if question_text else ""
         safe_answer = answer_text[:6000] if answer_text else ""
+
+        if question_type == 'psychometric':
+            layer_label = iceberg_layer.get("label", "Self-Image & Behavior") if iceberg_layer else "Self-Image & Behavior"
+            rubric_block = f"""
+This is a PSYCHOMETRIC / BEHAVIORAL question based on the Iceberg Competency Model (Focus Layer: {layer_label}).
+Do NOT penalize for lack of low-level technical syntax or coding details.
+Score the answer from 0 to 100 on three dimensions, keeping your lenient, supportive baseline in mind:
+1. Relevance  – does the response directly address the behavioral/situational dilemma or self-reflection prompt?
+2. Accuracy   – (Behavioral Depth & Self-Awareness) does the candidate show honest self-image, accountability, emotional maturity, and alignment with the {layer_label} competency?
+3. Clarity    – is the reflection clear, coherent, and authentic?"""
+        else:
+            rubric_block = """
+Score the answer from 0 to 100 on three dimensions, keeping your lenient, supportive baseline in mind:
+1. Relevance  – does it reasonably address the core of the question?
+2. Accuracy   – is the factual, domain, or procedural content generally correct (allow for minor slips)?
+3. Clarity    – is the explanation understandable and well-intentioned?"""
 
         prompt = f"""
 You are a supportive, Senior-medium-strict interviewer. 
@@ -141,11 +232,7 @@ Evaluate the candidate's answer to the following interview question.
 
 Question: {safe_question}
 Candidate's Answer: {safe_answer}
-
-Score the answer from 0 to 100 on three dimensions, keeping your lenient, supportive baseline in mind:
-1. Relevance  – does it reasonably address the core of the question?
-2. Accuracy   – is the factual, domain, or procedural content generally correct (allow for minor slips)?
-3. Clarity    – is the explanation understandable and well-intentioned?
+{rubric_block}
 
 Also provide a single overall score (0-100) and one sentence of brief, encouraging professional feedback.
 
@@ -170,10 +257,12 @@ Return ONLY a JSON object with this exact structure:
                 "feedback": "Could not evaluate.",
             }
 
-    def generate_next_question(self, interview, previous_answer=None, previous_score=None) -> str:
+    def generate_next_question(self, interview, previous_answer=None, previous_score=None, question_type=None, iceberg_layer=None) -> str:
         """
-        Generates the next interview question dynamically.
-        Varies difficulty from beginner to professional level based on performance.
+        Generates the next interview question dynamically based on interview_type:
+          - 'technical': 100% technical/domain
+          - 'technical_psychometric': 70% technical + 30% tech-situational psychometric (Iceberg Competency Model)
+          - 'psychometric': 100% behavioral & self-image (Iceberg Competency Model, no technical assessment)
         Enforces a conversational flow like two people speaking and strictly prevents duplicate questions.
         """
         jd_text = interview.job.description if interview.job else "No job description provided."
@@ -201,6 +290,14 @@ Return ONLY a JSON object with this exact structure:
         if not already_asked_list:
             already_asked_list = "(None)"
 
+        mode = self.normalize_interview_type(getattr(interview, 'interview_type', 'technical'))
+        if question_type is None:
+            question_type, iceberg_layer = self.get_question_plan(
+                mode,
+                len(already_asked_questions),
+                getattr(interview, 'num_questions', 5),
+            )
+
         # Difficulty logic for evaluating candidate from beginner to professional
         if previous_score is None:
             difficulty_instruction = (
@@ -223,6 +320,36 @@ Return ONLY a JSON object with this exact structure:
                 "about a simpler skill or concept listed on their resume to re-verify their understanding."
             )
 
+        if mode == 'psychometric':
+            layer = iceberg_layer or self.ICEBERG_COMPETENCY_LAYERS[0]
+            mode_instructions = f"""1. Act entirely as a warm, insightful behavioral interviewer / organizational psychologist having a natural 1-on-1 conversation. Use conversational phrasing like "I'm curious about...", "Tell me about a time...", or "How do you usually see yourself when...".
+2. STRICT PSYCHOMETRIC MODE (ICEBERG COMPETENCY MODEL): Do NOT assess technical skills, coding, architecture, frameworks, or domain tools. Do NOT ask technical trivia or how-to-build questions.
+3. Focus exclusively on the hidden layers below the waterline of the Iceberg Competency Model — specifically **{layer['label']}**: {layer['focus']}.
+4. Center the question on behavior, **self-image**, personal values, emotional reactions, handling feedback/failure, or team dynamics.
+5. Maintain a natural flow. If this is a follow-up, reflect briefly on what they shared and explore their deeper motivation or self-perception.
+6. NEVER repeat any of the PROHIBITED QUESTIONS listed above.
+7. Make the question sound completely unscripted. It must be spoken naturally and be no longer than 25 words.
+8. Return ONLY the spoken text of the next question. Do not include any quotes, preamble, or metadata."""
+        elif mode == 'technical_psychometric' and question_type == 'psychometric':
+            layer = iceberg_layer or self.ICEBERG_COMPETENCY_LAYERS[0]
+            mode_instructions = f"""1. Act entirely as a human engineering/hiring manager chatting casually. Use conversational phrasing like "So imagine...", "I'm curious how you'd handle...", or "Looking at how you work...".
+2. STRICT HYBRID PSYCHOMETRIC SLICE (ICEBERG COMPETENCY MODEL): Ask a **technical-situational psychometric question** that tests the **{layer['label']}** layer ({layer['focus']}) inside a realistic work/engineering scenario — for example: "If you found a critical bug in a production branch right before release, how would you handle it?", owning a mistake, resolving a technical disagreement, or communicating a missed deadline.
+3. Do NOT ask pure syntax/definition trivia here; focus on judgment, accountability, self-image, and behavior in a technical context.
+4. Maintain a natural flow and pivot smoothly from the conversation so far.
+5. NEVER repeat any of the PROHIBITED QUESTIONS listed above.
+6. Make the question sound completely unscripted. It must be spoken naturally and be no longer than 25 words.
+7. Return ONLY the spoken text of the next question. Do not include any quotes, preamble, or metadata."""
+        else:
+            mode_instructions = f"""1. Act entirely as a human hiring manager chatting casually. DO NOT sound like a robot or formal recruiter. Use conversational phrasing like "So I noticed...", "I was looking at your background and...", or "I'm curious about...".
+2. {difficulty_instruction}
+3. The interview questions must center heavily on the candidate's actual projects, skills, experiences, and achievements listed on their resume, matching them against the Job Description. Ask them to explain specific decisions, tools, methods, or processes they worked on.
+4. STRICT RULE FOR NON-IT ROLES: First, evaluate if the Job Description (JD) is for a Non-IT role (e.g., HR, Sales, Marketing, Finance, Operations, Customer Service, Legal, Design, Admin, Management, etc.). If it is a Non-IT role, DO NOT ask any software engineering, coding, technical development, or IT questions. Strictly ask questions about the domain, functional skills, soft skills, processes, and core responsibilities explicitly mentioned in the JD and candidate's resume. For IT roles, ask relevant technical/development questions strictly matching the JD.
+5. STRICT RULE - FOR NON-IT ROLES OUT-OF-JD RESPONSES: If the candidate's answer mentions technologies, tools, or topics outside of the Job Description (JD) requirements, DO NOT generate follow-up questions based on those out-of-JD responses. Pivot smoothly and steer the interview back to skills, topics, or projects relevant to the Job Description requirements.
+6. Maintain a natural flow. If this is a follow-up, pivot naturally based on their last answer (provided it aligns with JD requirements). If they struggled or went off-topic, say "Let me switch gears..." and ask about a different project or skill required by the JD.
+7. NEVER repeat any of the PROHIBITED QUESTIONS listed above.
+8. Make the question sound completely unscripted. It must be spoken naturally and be no longer than 25 words.
+9. Return ONLY the spoken text of the next question. Do not include any quotes, preamble, or metadata."""
+
         prompt = f"""
 You are a Senior Recruiter / Hiring Manager conducting a live, voice-only, highly interactive and conversational 1-on-1 interview.
 The interview must sound like a natural, friendly two-person conversation.
@@ -243,21 +370,59 @@ PROHIBITED QUESTIONS (You are forbidden from repeating, rephrasing, or asking th
 {already_asked_list}
 
 Instruction:
-1. Act entirely as a human hiring manager chatting casually. DO NOT sound like a robot or formal recruiter. Use conversational phrasing like "So I noticed...", "I was looking at your background and...", or "I'm curious about...".
-2. {difficulty_instruction}
-3. The interview questions must center heavily on the candidate's actual projects, skills, experiences, and achievements listed on their resume, matching them against the Job Description. Ask them to explain specific decisions, tools, methods, or processes they worked on.
-4. STRICT RULE FOR NON-IT ROLES: First, evaluate if the Job Description (JD) is for a Non-IT role (e.g., HR, Sales, Marketing, Finance, Operations, Customer Service, Legal, Design, Admin, Management, etc.). If it is a Non-IT role, DO NOT ask any software engineering, coding, technical development, or IT questions. Strictly ask questions about the domain, functional skills, soft skills, processes, and core responsibilities explicitly mentioned in the JD and candidate's resume. For IT roles, ask relevant technical/development questions strictly matching the JD.
-5. STRICT RULE - FOR NON-IT ROLES OUT-OF-JD RESPONSES: If the candidate's answer mentions technologies, tools, or topics outside of the Job Description (JD) requirements, DO NOT generate follow-up questions based on those out-of-JD responses. Pivot smoothly and steer the interview back to skills, topics, or projects relevant to the Job Description requirements.
-6. Maintain a natural flow. If this is a follow-up, pivot naturally based on their last answer (provided it aligns with JD requirements). If they struggled or went off-topic, say "Let me switch gears..." and ask about a different project or skill required by the JD.
-7. NEVER repeat any of the PROHIBITED QUESTIONS listed above.
-8. Make the question sound completely unscripted. It must be spoken naturally and be no longer than 25 words.
-9. Return ONLY the spoken text of the next question. Do not include any quotes, preamble, or metadata.
+{mode_instructions}
 """
         try:
             return self._chat_text(prompt, temperature=0.85)
         except Exception as e:
             print(f"Groq Error (generate_next_question): {e}")
+            if question_type == 'psychometric':
+                if mode == 'technical_psychometric':
+                    return "If you discovered a critical bug in a production branch right before a release, how would you handle it and communicate with your team?"
+                return "Tell me about a time you received tough feedback on your work — how did it affect how you saw your own strengths and next steps?"
             return "Can you tell me about a key project or achievement from your recent experience that best demonstrates your skills for this role?"
+
+    def build_report_prompt(self, interview, responses_text: str, status_note: str = "") -> str:
+        """Build the final report prompt tailored to the interview's mode."""
+        mode = self.normalize_interview_type(getattr(interview, 'interview_type', 'technical'))
+        jd_summary = interview.job.description[:500] if interview.job else ""
+
+        if mode == 'psychometric':
+            role_intro = (
+                "You are an Organizational Psychologist and Senior Talent Assessor. Summarize this purely psychometric interview "
+                "using the Iceberg Competency Model (Self-Image, Social Role, Traits, and Motives). "
+                "Do NOT penalize the candidate for lack of technical details — technical skills were not assessed."
+            )
+        elif mode == 'technical_psychometric':
+            role_intro = (
+                "You are a Senior Engineering Talent Lead. Summarize this hybrid Technical (70%) + Psychometric (30%, Iceberg Competency Model) interview. "
+                "Assess both the candidate's technical competence and their behavioral judgment, self-image, ownership, and social role in technical scenarios."
+            )
+        else:
+            role_intro = "You are a Senior Talent Acquisition Lead. Summarize this technical interview."
+
+        return f"""
+{role_intro}
+Job Description: {jd_summary}
+Responses:
+{responses_text}{status_note}
+
+Provide:
+1. Overall Score (0-100)
+2. Overall Summary (brief 2-3 sentence overview of the performance)
+3. Strengths
+4. Weaknesses
+5. Recommendation (Hire/Reject/Maybe)
+
+Return ONLY a JSON object:
+{{
+    "overall_score": 85,
+    "overall_summary": "A brief overview...",
+    "strengths": "List strengths",
+    "weaknesses": "List weaknesses",
+    "recommendation": "Hire"
+}}
+"""
 
 
 

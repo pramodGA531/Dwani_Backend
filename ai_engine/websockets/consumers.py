@@ -60,7 +60,7 @@ class InterviewConsumer(AsyncWebsocketConsumer):
 
     async def handle_session_start(self):
         await self.update_interview_status('in_progress')
-        question_text = await self.generate_next_question(None, None)
+        question_text = await self.generate_next_question(None, None, question_index=0)
         await self.channel_layer.group_send(self.room_group_name, {
             'type': 'question_event',
             'question_index': 1,
@@ -73,7 +73,7 @@ class InterviewConsumer(AsyncWebsocketConsumer):
         question_text = data.get('question_text', '')
 
         # Score answer
-        evaluation = await self.evaluate_answer(question_text, answer_text)
+        evaluation = await self.evaluate_answer(question_text, answer_text, question_index=max(0, question_index - 1))
 
         # Persist response
         await self.save_response(question_index, question_text, answer_text, evaluation)
@@ -87,8 +87,8 @@ class InterviewConsumer(AsyncWebsocketConsumer):
             'evaluation': evaluation,
         })
 
-        # End after 5 questions
-        if question_index >= 5:
+        total_questions = getattr(self.interview, 'num_questions', 5) or 5
+        if question_index >= total_questions:
             await self.update_interview_status('completed')
             await self.channel_layer.group_send(self.room_group_name, {
                 'type': 'end_session_event',
@@ -97,7 +97,11 @@ class InterviewConsumer(AsyncWebsocketConsumer):
             return
 
         # Generate next question dynamically
-        next_q = await self.generate_next_question(answer_text, evaluation.get('overall_score', 50))
+        next_q = await self.generate_next_question(
+            answer_text,
+            evaluation.get('overall_score', 50),
+            question_index=question_index,
+        )
         await self.channel_layer.group_send(self.room_group_name, {
             'type': 'question_event',
             'question_index': question_index + 1,
@@ -200,15 +204,32 @@ class InterviewConsumer(AsyncWebsocketConsumer):
         )
 
     @sync_to_async
-    def generate_next_question(self, previous_answer, previous_score):
+    def generate_next_question(self, previous_answer, previous_score, question_index=0):
         service = GroqAIService()
+        q_type, iceberg_layer = service.get_question_plan(
+            getattr(self.interview, 'interview_type', 'technical'),
+            question_index,
+            getattr(self.interview, 'num_questions', 5),
+        )
         return service.generate_next_question(
             interview=self.interview,
             previous_answer=previous_answer,
             previous_score=previous_score,
+            question_type=q_type,
+            iceberg_layer=iceberg_layer,
         )
 
     @sync_to_async
-    def evaluate_answer(self, question_text, answer_text):
+    def evaluate_answer(self, question_text, answer_text, question_index=0):
         service = GroqAIService()
-        return service.evaluate_answer(question_text, answer_text)
+        q_type, iceberg_layer = service.get_question_plan(
+            getattr(self.interview, 'interview_type', 'technical'),
+            question_index,
+            getattr(self.interview, 'num_questions', 5),
+        )
+        return service.evaluate_answer(
+            question_text,
+            answer_text,
+            question_type=q_type,
+            iceberg_layer=iceberg_layer,
+        )

@@ -20,16 +20,23 @@ class Interview(models.Model):
         ('on_hold',      'On Hold'),
     )
 
+    INTERVIEW_TYPE_CHOICES = (
+        ('technical',              'Purely Technical'),
+        ('technical_psychometric', 'Technical + Psychometric (70/30)'),
+        ('psychometric',           'Purely Psychometric (Iceberg Model)'),
+    )
+
     job       = models.ForeignKey(Job, on_delete=models.CASCADE, related_name='interviews')
     candidate = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='interviews')
 
-    session_token = models.CharField(max_length=255, unique=True, null=True, blank=True)
-    link1         = models.URLField(max_length=500, blank=True)
-    link2         = models.URLField(max_length=500, blank=True)
-    link1_expiry  = models.DateTimeField(null=True, blank=True)
+    session_token  = models.CharField(max_length=255, unique=True, null=True, blank=True)
+    link1          = models.URLField(max_length=500, blank=True)
+    link2          = models.URLField(max_length=500, blank=True)
+    link1_expiry   = models.DateTimeField(null=True, blank=True)
 
-    status       = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
-    resume_text  = models.TextField(blank=True, null=True)
+    status         = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
+    interview_type = models.CharField(max_length=32, choices=INTERVIEW_TYPE_CHOICES, default='technical')
+    resume_text    = models.TextField(blank=True, null=True)
 
     question_bank = models.JSONField(default=list, blank=True)
     skills       = models.JSONField(default=list, blank=True)
