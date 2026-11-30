@@ -518,17 +518,23 @@ class STTConsumer(AsyncWebsocketConsumer):
         self._save_debug_wav()
 
         # ── Build final response ──────────────────────────────────────────────
-        if transcript and transcript.strip():
-            final_text = transcript.strip()
-        else:
-            final_text = self._empty_transcript_message()
-
         self.audio_buffer = np.array([], dtype=np.float32)
-        await self.send(json.dumps({
-            "type": "transcript",
-            "text": final_text,
-            "is_final": True,
-        }))
+
+        if transcript and transcript.strip():
+            await self.send(json.dumps({
+                "type": "transcript",
+                "text": transcript.strip(),
+                "is_final": True,
+            }))
+        else:
+            # No speech detected or API returned empty — tell the frontend to retry/skip,
+            # NOT to submit "candidate did not respond" as an actual answer.
+            print("[STT] Empty transcript — sending no_speech signal to frontend")
+            await self.send(json.dumps({
+                "type": "no_speech",
+                "text": "",
+                "is_final": True,
+            }))
 
     # ── Gemini REST transcription (models/gemini-*-transcribe) ─────────────────
 
@@ -549,83 +555,102 @@ class STTConsumer(AsyncWebsocketConsumer):
                 print("[STT] GEMINI_API_KEY is not set in .env")
                 return ""
 
-            # ── Build WAV bytes from the accumulated PCM buffer ───────────────
-            wav_io = BytesIO()
-            audio_int16 = (np.clip(self.audio_buffer, -1.0, 1.0) * 32767).astype(np.int16)
-            with wave.open(wav_io, 'wb') as wf:
-                wf.setnchannels(1)
-                wf.setsampwidth(2)
-                wf.setframerate(16000)
-                wf.writeframes(audio_int16.tobytes())
-            wav_bytes = wav_io.getvalue()
-            audio_b64 = base64.b64encode(wav_bytes).decode("utf-8")
+            # ── Split into <=15s chunks (~480 KB WAV each) to avoid TLS write timeouts ──
+            import requests as _requests
 
-            print(f"[STT] Gemini REST transcribe — model={GEMINI_STT_MODEL}, audio={len(wav_bytes)} bytes")
-
-            # ── Build REST request ────────────────────────────────────────────
-            # models/gemini-*-transcribe is a dedicated STT model.
-            # DO NOT include a text instruction part — the model only expects audio.
-            # responseModalities must be set to ["TEXT"] so the response carries text.
             url = (
                 f"https://generativelanguage.googleapis.com/v1beta/"
                 f"{GEMINI_STT_MODEL}:generateContent?key={GEMINI_API_KEY}"
             )
-            payload = {
-                "contents": [{
-                    "parts": [
-                        {
-                            "inlineData": {
-                                "mimeType": "audio/wav",
-                                "data": audio_b64
-                            }
-                        }
-                    ]
-                }],
-                "generationConfig": {
-                    "responseModalities": ["TEXT"]
-                }
-            }
+            chunk_samples = 16000 * 15  # 15 seconds at 16 kHz
+            total_samples = len(self.audio_buffer)
+            chunks = [
+                self.audio_buffer[i : i + chunk_samples]
+                for i in range(0, total_samples, chunk_samples)
+            ]
 
-            # ── Fire the request in a thread (blocking I/O) ───────────────────
-            def _do_request():
-                import requests as _requests
+            def _transcribe_chunk(chunk_idx: int, chunk_arr: np.ndarray) -> str:
+                wav_io = BytesIO()
+                audio_int16 = (np.clip(chunk_arr, -1.0, 1.0) * 32767).astype(np.int16)
+                with wave.open(wav_io, 'wb') as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(16000)
+                    wf.writeframes(audio_int16.tobytes())
+                wav_bytes = wav_io.getvalue()
+                audio_b64 = base64.b64encode(wav_bytes).decode("utf-8")
+
+                print(
+                    f"[STT] Gemini REST transcribe — model={GEMINI_STT_MODEL}, "
+                    f"chunk={chunk_idx + 1}/{len(chunks)}, audio={len(wav_bytes)} bytes"
+                )
+
+                # models/gemini-*-transcribe is a dedicated STT model.
+                # DO NOT include a text instruction part — the model only expects audio.
+                # responseModalities must be set to ["TEXT"] so the response carries text.
+                payload = {
+                    "contents": [{
+                        "parts": [
+                            {
+                                "inlineData": {
+                                    "mimeType": "audio/wav",
+                                    "data": audio_b64
+                                }
+                            }
+                        ]
+                    }],
+                    "generationConfig": {
+                        "responseModalities": ["TEXT"]
+                    }
+                }
+
                 last_err = None
+                result = None
                 for attempt in range(2):
                     try:
                         resp = _requests.post(
                             url,
                             json=payload,
-                            headers={"Content-Type": "application/json"},
-                            timeout=(15, 90),
+                            headers={"Content-Type": "application/json", "Connection": "close"},
+                            timeout=(20, 90),
                         )
                         resp.raise_for_status()
-                        return resp.json()
+                        result = resp.json()
+                        break
                     except (_requests.exceptions.Timeout, _requests.exceptions.ConnectionError) as err:
                         last_err = err
                         if attempt == 0:
-                            print(f"[STT] Gemini REST attempt 1 timed out/failed ({err}), retrying...")
+                            print(f"[STT] Gemini REST chunk {chunk_idx + 1} attempt 1 failed ({err}), retrying...")
                             continue
                         raise
-                raise last_err
+                if result is None and last_err is not None:
+                    raise last_err
 
-            result = await asyncio.to_thread(_do_request)
+                candidates = (result or {}).get("candidates", [])
+                if not candidates:
+                    print(f"[STT] Gemini REST: no candidates — full response: {result}")
+                    return ""
 
-            # ── Extract transcript text ───────────────────────────────────────
-            candidates = result.get("candidates", [])
-            if not candidates:
-                print(f"[STT] Gemini REST: no candidates — full response: {result}")
-                return ""
+                parts = candidates[0].get("content", {}).get("parts", [])
+                text_parts = []
+                for p in parts:
+                    if "audioTranscription" in p:
+                        text_parts.append(p["audioTranscription"].get("text", ""))
+                    else:
+                        text_parts.append(p.get("text", ""))
+                return " ".join(text_parts).strip()
 
-            parts = candidates[0].get("content", {}).get("parts", [])
-            text_parts = []
-            for p in parts:
-                if "audioTranscription" in p:
-                    text_parts.append(p["audioTranscription"].get("text", ""))
-                else:
-                    text_parts.append(p.get("text", ""))
-            text = " ".join(text_parts).strip()
+            def _do_all_chunks() -> str:
+                transcripts = []
+                for idx, chunk_arr in enumerate(chunks):
+                    t = _transcribe_chunk(idx, chunk_arr)
+                    if t:
+                        transcripts.append(t)
+                return " ".join(transcripts).strip()
+
+            text = await asyncio.to_thread(_do_all_chunks)
             if not text:
-                print(f"[STT] Gemini REST: empty text — full response: {result}")
+                print("[STT] Gemini REST: empty text across all chunks")
             else:
                 print(f"[STT] Gemini REST transcript: {text!r}")
             return text
