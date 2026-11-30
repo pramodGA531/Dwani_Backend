@@ -103,6 +103,13 @@ class InviteCandidateView(APIView):
         from ai_engine.services.groq_service import GroqAIService
         raw_interview_type = request.data.get('interview_type', 'technical')
         interview_type = GroqAIService.normalize_interview_type(raw_interview_type)
+        config_data = request.data.get('config') if isinstance(request.data.get('config'), dict) else {}
+        target_accent = (
+            request.data.get('target_accent')
+            or config_data.get('target_accent')
+            or getattr(job, 'target_accent', None)
+            or 'neutral'
+        )
 
         interview = Interview.objects.create(
             job=job,
@@ -118,7 +125,8 @@ class InviteCandidateView(APIView):
             interview_type=interview_type,
             start_date=start_date,
             start_time=start_time,
-            ats_score=ats_score
+            ats_score=ats_score,
+            target_accent=target_accent
         )
 
         # Store candidate name in the normalised CandidateProfile table
@@ -296,7 +304,8 @@ class ValidateSessionView(APIView):
                 "status": interview.status,
                 "interview_id": str(interview.id),
                 "recruiter_name": interview.job.recruiter.email,
-                "access_token": str(refresh.access_token)
+                "access_token": str(refresh.access_token),
+                "target_accent": getattr(interview, 'target_accent', 'neutral') or 'neutral'
             }, status=status.HTTP_200_OK)
 
             
@@ -383,8 +392,7 @@ class StartInterviewView(APIView):
                 "candidate_name": interview.candidate_name or interview.candidate.email,
                 "job_title": interview.job.title,
                 "status": interview.status,
-                "num_questions": interview.num_questions,
-                "interview_type": interview.interview_type
+                "num_questions": interview.num_questions
             }, status=status.HTTP_200_OK)
 
         except Interview.DoesNotExist:
@@ -397,16 +405,26 @@ def generate_interview_report(interview):
         from ai_engine.services.groq_service import GroqAIService
         
         ai_service = GroqAIService()
-        responses = InterviewResponse.objects.filter(interview=interview)
-        
+        responses = list(InterviewResponse.objects.filter(interview=interview).order_by('question_index'))
+        score_summary = ai_service.compute_report_scores(interview, responses, fallback_overall=0)
+        q_meta = score_summary.get("question_meta", {})
+
         status_note = ""
         if interview.status == 'malpractice':
             status_note = "\nCRITICAL NOTE: This interview was TERMINATED EARLY due to suspected malpractice (e.g. cheating, tab switching, multiple people). You must give an overall score of 0, and strongly recommend 'Reject'."
             
-        if not responses.exists() and interview.status == 'malpractice':
+        if not responses and interview.status == 'malpractice':
             responses_text = "No responses provided (Interview terminated early)."
         else:
-            responses_text = "\n".join([f"Q: {r.question_text}\nA: {r.answer_text}\nScore: {r.relevance_score+r.accuracy_score+r.clarity_score}/300" for r in responses])
+            lines = []
+            for r in responses:
+                meta = q_meta.get(r.question_index, {})
+                q_type = meta.get("type", "technical")
+                layer = meta.get("iceberg_layer")
+                tag = f"PSYCHOMETRIC - {layer.replace('_', ' ').title()}" if (q_type == 'psychometric' and layer) else q_type.upper()
+                total_r = (r.relevance_score or 0) + (r.accuracy_score or 0) + (r.clarity_score or 0)
+                lines.append(f"[{tag}] Q: {r.question_text}\nA: {r.answer_text}\nScore: {total_r}/300")
+            responses_text = "\n".join(lines)
         
         report_prompt = ai_service.build_report_prompt(
             interview,
@@ -414,6 +432,14 @@ def generate_interview_report(interview):
             status_note=status_note,
         )
         report_data = ai_service._chat_json(report_prompt)
+
+        accent_scores = [r.accent_score for r in responses if r.accent_score is not None]
+        avg_accent_score = round(sum(accent_scores) / len(accent_scores)) if accent_scores else None
+        detected_accents = [r.detected_accent for r in responses if r.detected_accent]
+        primary_accent = max(set(detected_accents), key=detected_accents.count) if detected_accents else None
+        accent_feedbacks = [r.accent_feedback for r in responses if r.accent_feedback]
+        accent_summary = accent_feedbacks[-1] if accent_feedbacks else ""
+
         report_obj = Report.objects.create(
             interview=interview,
             overall_score=report_data.get('overall_score', 0),
@@ -421,6 +447,9 @@ def generate_interview_report(interview):
             strengths=report_data.get('strengths', ''),
             weaknesses=report_data.get('weaknesses', ''),
             recommendation=report_data.get('recommendation', 'Reject'),
+            accent_score=avg_accent_score,
+            detected_accent=primary_accent,
+            accent_summary=accent_summary,
             is_visible_to_candidate=True
         )
 
@@ -434,10 +463,12 @@ def generate_interview_report(interview):
             all_responses = InterviewResponse.objects.filter(interview=interview).order_by('question_index')
             supabase_report_payload = {
                 "interview_id": str(interview.id),
+                "interview_type": score_summary["interview_type"],
                 "candidate_name": interview.candidate_name or candidate_email,
                 "candidate_email": candidate_email,
                 "job_title": interview.job.title if interview.job else "",
                 "overall_score": report_data.get('overall_score'),
+                "scores": score_summary["scores"],
                 "overall_summary": report_data.get('overall_summary'),
                 "strengths": report_data.get('strengths'),
                 "weaknesses": report_data.get('weaknesses'),
@@ -508,6 +539,11 @@ class SubmitAnswerView(APIView):
                 next_index,
                 interview.num_questions,
             )
+            target_accent = (
+                getattr(interview, 'target_accent', None)
+                or (getattr(interview.job, 'target_accent', None) if getattr(interview, 'job', None) else None)
+                or 'neutral'
+            )
 
             # Run evaluation and next question generation concurrently to save time
             with concurrent.futures.ThreadPoolExecutor() as executor:
@@ -517,6 +553,7 @@ class SubmitAnswerView(APIView):
                     answer_text,
                     question_type=curr_q_type,
                     iceberg_layer=curr_iceberg_layer,
+                    target_accent=target_accent,
                 )
                 
                 # We only need a next question if we are not at the end of the interview
@@ -539,6 +576,9 @@ class SubmitAnswerView(APIView):
                         "relevance_score": 50,
                         "accuracy_score": 50,
                         "clarity_score": 50,
+                        "accent_score": 75,
+                        "detected_accent": "Neutral English",
+                        "accent_feedback": "Speech recorded.",
                         "overall_score": 50,
                         "feedback": "Could not evaluate due to a timeout or error."
                     }
@@ -558,7 +598,10 @@ class SubmitAnswerView(APIView):
                 answer_text=answer_text,
                 relevance_score=evaluation.get('relevance_score'),
                 accuracy_score=evaluation.get('accuracy_score'),
-                clarity_score=evaluation.get('clarity_score')
+                clarity_score=evaluation.get('clarity_score'),
+                accent_score=evaluation.get('accent_score'),
+                detected_accent=evaluation.get('detected_accent'),
+                accent_feedback=evaluation.get('accent_feedback')
             )
 
             # Broadcast Answer to Live Monitoring
@@ -692,6 +735,9 @@ class GetResultsView(APIView):
                 "relevance_score": r.relevance_score,
                 "accuracy_score": r.accuracy_score,
                 "clarity_score": r.clarity_score,
+                "accent_score": r.accent_score,
+                "detected_accent": r.detected_accent,
+                "accent_feedback": r.accent_feedback,
             }
             for r in responses
         ]
@@ -979,15 +1025,25 @@ class ReportsView(APIView):
                             interview__job__recruiter=user
                         )
                 
-                responses = InterviewResponse.objects.filter(interview=report.interview).order_by('question_index')
-                
+                from ai_engine.services.groq_service import GroqAIService
+                responses = list(InterviewResponse.objects.filter(interview=report.interview).order_by('question_index'))
+                score_summary = GroqAIService.compute_report_scores(
+                    report.interview,
+                    responses,
+                    fallback_overall=report.overall_score or 80.0,
+                )
+                q_meta = score_summary.get("question_meta", {})
+
                 transcript = []
                 for r in responses:
                     t_str = r.timestamp.strftime('%I:%M %p') if r.timestamp else ""
+                    meta = q_meta.get(r.question_index, {})
                     transcript.append({
                         "id": f"q-{r.id}",
                         "role": "ai",
                         "text": r.question_text,
+                        "question_type": meta.get("type", "technical"),
+                        "iceberg_layer": meta.get("iceberg_layer"),
                         "timestamp": t_str
                     })
                     transcript.append({
@@ -1007,23 +1063,8 @@ class ReportsView(APIView):
                             items.append(line)
                     return items
 
-                total_responses = responses.count()
-                if total_responses > 0:
-                    avg_relevance = sum(r.relevance_score or 0 for r in responses) / total_responses
-                    avg_accuracy = sum(r.accuracy_score or 0 for r in responses) / total_responses
-                    avg_clarity = sum(r.clarity_score or 0 for r in responses) / total_responses
-                else:
-                    avg_relevance = report.overall_score or 80.0
-                    avg_accuracy = report.overall_score or 80.0
-                    avg_clarity = report.overall_score or 80.0
-
-                scores_dict = {
-                    "technical": round(avg_accuracy),
-                    "communication": round(avg_clarity),
-                    "problem_solving": round(avg_relevance)
-                }
-                
-                calculated_overall = round((avg_accuracy + avg_clarity + avg_relevance) / 3)
+                scores_dict = score_summary["scores"]
+                calculated_overall = score_summary["overall_score"]
                 
                 try:
                     from ai_engine.models import CandidateReview
@@ -1055,6 +1096,7 @@ class ReportsView(APIView):
 
                 return Response({
                     "id": str(report.interview.id),
+                    "interview_type": score_summary["interview_type"],
                     "candidate_name": report.interview.candidate_name or report.interview.candidate.email,
                     "candidate_email": report.interview.candidate.email,
                     "profile_picture": getattr(report.interview.candidate.candidate_profile, 'profile_picture', None) if hasattr(report.interview.candidate, 'candidate_profile') else None,
@@ -1067,6 +1109,9 @@ class ReportsView(APIView):
                     "weaknesses": clean_list(report.weaknesses),
                     "transcript": transcript,
                     "scores": scores_dict,
+                    "accent_score": report.accent_score,
+                    "detected_accent": report.detected_accent,
+                    "accent_summary": report.accent_summary,
                     "pdf_url": report.pdf_s3_url,
                     "candidate_feedback": candidate_feedback,
                     "anomalies": anomalies_data,
@@ -1108,18 +1153,17 @@ class ReportsView(APIView):
             paginator = StandardResultsSetPagination()
             paginated_reports = paginator.paginate_queryset(reports, request)
             
+            from ai_engine.services.groq_service import GroqAIService
             reports_list = []
             for r in paginated_reports:
-                # Calculate mathematical average instead of using AI overall score
-                responses = r.interview.responses.all()
-                total_resp = len(responses)
-                if total_resp > 0:
-                    avg_rel = sum(resp.relevance_score or 0 for resp in responses) / total_resp
-                    avg_acc = sum(resp.accuracy_score or 0 for resp in responses) / total_resp
-                    avg_cla = sum(resp.clarity_score or 0 for resp in responses) / total_resp
-                    score = round((avg_rel + avg_acc + avg_cla) / 3)
-                else:
-                    score = r.overall_score or 0
+                # Calculate mode-aware mathematical average instead of using AI overall score
+                responses = list(r.interview.responses.all())
+                score_summary = GroqAIService.compute_report_scores(
+                    r.interview,
+                    responses,
+                    fallback_overall=r.overall_score or 0,
+                )
+                score = score_summary["overall_score"]
 
                 if score >= 85:
                     match_tier = "Expert Match"
@@ -1159,6 +1203,7 @@ class ReportsView(APIView):
                 reports_list.append({
                     "id": str(r.id),
                     "uuid": str(r.uuid),
+                    "interview_type": score_summary["interview_type"],
                     "name": r.interview.candidate_name or r.interview.candidate.email,
                     "email": r.interview.candidate.email,
                     "profile_picture": getattr(r.interview.candidate.candidate_profile, 'profile_picture', None) if hasattr(r.interview.candidate, 'candidate_profile') else None,
@@ -1259,14 +1304,17 @@ class LiveMonitoringDetailView(APIView):
                 avg_relevance = sum(r.relevance_score or 0 for r in responses) / total_responses
                 avg_accuracy = sum(r.accuracy_score or 0 for r in responses) / total_responses
                 avg_clarity = sum(r.clarity_score or 0 for r in responses) / total_responses
+                avg_accent = sum(r.accent_score or 0 for r in responses) / total_responses
             else:
                 avg_relevance = 80.0
                 avg_accuracy = 80.0
                 avg_clarity = 80.0
+                avg_accent = 80.0
 
             scores = {
                 "technical": round(avg_accuracy),
                 "communication": round(avg_clarity),
+                "accent": round(avg_accent),
                 "problem_solving": round(avg_relevance)
             }
 

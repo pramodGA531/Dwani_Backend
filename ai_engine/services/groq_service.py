@@ -200,10 +200,11 @@ Return ONLY a valid JSON object with this structure:
                 },
             }
 
-    def evaluate_answer(self, question_text: str, answer_text: str, question_type: str = 'technical', iceberg_layer: dict = None) -> dict:
+    def evaluate_answer(self, question_text: str, answer_text: str, question_type: str = 'technical', iceberg_layer: dict = None, target_accent: str = 'neutral') -> dict:
         """
-        Evaluates a candidate's answer and returns scoring dimensions.
-        Adapts the evaluation rubric for psychometric (Iceberg Competency Model) vs technical questions.
+        Evaluates a candidate's answer and returns scoring dimensions,
+        combining interview mode (Technical vs Psychometric Iceberg Competency Model)
+        and target accent evaluation.
         """
         safe_question = question_text[:2000] if question_text else ""
         safe_answer = answer_text[:6000] if answer_text else ""
@@ -224,9 +225,22 @@ Score the answer from 0 to 100 on three dimensions, keeping your lenient, suppor
 2. Accuracy   – is the factual, domain, or procedural content generally correct (allow for minor slips)?
 3. Clarity    – is the explanation understandable and well-intentioned?"""
 
+        accent_norm = (target_accent or 'neutral').strip().lower()
+        if accent_norm == 'agnostic':
+            accent_instruction = (
+                "- Accent-Agnostic mode is enabled: do NOT penalize for regional accent; "
+                "score accent_score based purely on intelligibility and pacing, and identify the detected accent neutrally."
+            )
+        else:
+            accent_instruction = (
+                f"- Target accent preference: '{accent_norm}'. Identify the candidate's detected accent "
+                '(e.g. "American English", "British English", "Indian English", "Neutral / Global English", etc.) '
+                "and provide one concise phrase of accent feedback (e.g. \"Clear enunciation and neutral international cadence.\")."
+            )
+
         prompt = f"""
-You are a supportive, Senior-medium-strict interviewer. 
-Your goal is to evaluate the candidate's answer fairly, being lenient on minor grammatical errors, nervousness, or slight hesitations. Reward effort, partial correctness, and a general understanding of the concepts rather than demanding absolute perfection.
+You are a supportive, Senior-medium-strict interviewer and communication coach. 
+Your goal is to evaluate the candidate's answer fairly, being lenient on minor nervousness or slight hesitations inherent to spoken voice interviews. Reward effort, practical depth, and logical reasoning.
 
 Evaluate the candidate's answer to the following interview question.
 
@@ -234,27 +248,42 @@ Question: {safe_question}
 Candidate's Answer: {safe_answer}
 {rubric_block}
 
-Also provide a single overall score (0-100) and one sentence of brief, encouraging professional feedback.
+Also:
+{accent_instruction}
+- Provide an overall score (0-100) and one sentence of brief, encouraging professional feedback.
 
 Return ONLY a JSON object with this exact structure:
 {{
     "relevance_score": 85,
     "accuracy_score": 90,
     "clarity_score": 80,
-    "overall_score": 85,
+    "accent_score": 88,
+    "detected_accent": "Neutral / Global English",
+    "accent_feedback": "Well-articulated with clear international intelligibility.",
+    "overall_score": 86,
     "feedback": "Professional feedback here."
 }}
 """
         try:
-            return self._chat_json(prompt)
+            res = self._chat_json(prompt)
+            if 'accent_score' not in res:
+                res['accent_score'] = res.get('clarity_score', 80)
+            if 'detected_accent' not in res:
+                res['detected_accent'] = "Neutral / Global English"
+            if 'accent_feedback' not in res:
+                res['accent_feedback'] = "Clear pronunciation and delivery."
+            return res
         except Exception as e:
             print(f"Groq Error (evaluate_answer): {e}")
             return {
-                "relevance_score": 0,
-                "accuracy_score": 0,
-                "clarity_score": 0,
-                "overall_score": 0,
-                "feedback": "Could not evaluate.",
+                "relevance_score": 50,
+                "accuracy_score": 50,
+                "clarity_score": 50,
+                "accent_score": 75,
+                "detected_accent": "Neutral English",
+                "accent_feedback": "Response recorded.",
+                "overall_score": 50,
+                "feedback": "Could not evaluate due to a timeout or error.",
             }
 
     def generate_next_question(self, interview, previous_answer=None, previous_score=None, question_type=None, iceberg_layer=None) -> str:
@@ -390,13 +419,15 @@ Instruction:
         if mode == 'psychometric':
             role_intro = (
                 "You are an Organizational Psychologist and Senior Talent Assessor. Summarize this purely psychometric interview "
-                "using the Iceberg Competency Model (Self-Image, Social Role, Traits, and Motives). "
-                "Do NOT penalize the candidate for lack of technical details — technical skills were not assessed."
+                "evaluating ONLY the Iceberg Competency Model dimensions: Self-Image, Motives, and Traits. "
+                "Do NOT evaluate technical skills, coding, or problem-solving, and do NOT penalize the candidate for lack of technical details. "
+                "Ensure overall_summary, strengths, and weaknesses specifically reflect Self-Image, Motives, and Traits."
             )
         elif mode == 'technical_psychometric':
             role_intro = (
                 "You are a Senior Engineering Talent Lead. Summarize this hybrid Technical (70%) + Psychometric (30%, Iceberg Competency Model) interview. "
-                "Assess both the candidate's technical competence and their behavioral judgment, self-image, ownership, and social role in technical scenarios."
+                "Evaluate BOTH the candidate's Technical Competence (technical knowledge and problem-solving) AND their Psychometric profile "
+                "(Self-Image, Motives, and Traits in engineering/workplace scenarios)."
             )
         else:
             role_intro = "You are a Senior Talent Acquisition Lead. Summarize this technical interview."
@@ -423,6 +454,146 @@ Return ONLY a JSON object:
     "recommendation": "Hire"
 }}
 """
+
+    @classmethod
+    def compute_report_scores(cls, interview, responses, fallback_overall: float = 80.0) -> dict:
+        """
+        Compute mode-aware report scores from InterviewResponse records and question_bank.
+          - technical: technical, communication, problem_solving, accent
+          - psychometric: ONLY self_image, motives, traits (+ accent)
+          - technical_psychometric: BOTH technical/problem_solving AND self_image, motives, traits (+ communication, accent)
+        """
+        mode = cls.normalize_interview_type(getattr(interview, 'interview_type', 'technical'))
+        resp_list = list(responses)
+        total_responses = len(resp_list)
+        total_q = max(total_responses, getattr(interview, 'num_questions', 5) or 5)
+
+        bank_map = {}
+        for item in (getattr(interview, 'question_bank', None) or []):
+            if isinstance(item, dict) and 'index' in item:
+                bank_map[item['index']] = (
+                    item.get('type'),
+                    item.get('iceberg_layer'),
+                )
+
+        question_meta = {}
+        for r in resp_list:
+            q_idx = getattr(r, 'question_index', 0)
+            b_type, b_layer = bank_map.get(q_idx, (None, None))
+            if not b_type:
+                b_type, layer_dict = cls.get_question_plan(mode, q_idx, total_q)
+                b_layer = layer_dict['key'] if layer_dict else None
+            elif b_type == 'psychometric' and not b_layer:
+                _, layer_dict = cls.get_question_plan(mode, q_idx, total_q)
+                b_layer = layer_dict['key'] if layer_dict else 'self_image'
+            question_meta[q_idx] = {"type": b_type, "iceberg_layer": b_layer}
+
+        if total_responses == 0:
+            fb = round(fallback_overall or 0)
+            if mode == 'psychometric':
+                scores = {"self_image": fb, "motives": fb, "traits": fb, "accent": fb}
+            elif mode == 'technical_psychometric':
+                scores = {
+                    "technical": fb,
+                    "problem_solving": fb,
+                    "self_image": fb,
+                    "motives": fb,
+                    "traits": fb,
+                    "communication": fb,
+                    "accent": fb,
+                }
+            else:
+                scores = {"technical": fb, "communication": fb, "accent": fb, "problem_solving": fb}
+            return {
+                "interview_type": mode,
+                "overall_score": fb,
+                "scores": scores,
+                "question_meta": question_meta,
+                "avg_accent": fb,
+            }
+
+        def _resp_avg(r):
+            return ((r.relevance_score or 0) + (r.accuracy_score or 0) + (r.clarity_score or 0)) / 3.0
+
+        avg_clarity = sum(r.clarity_score or 0 for r in resp_list) / total_responses
+        avg_accent = sum(r.accent_score or 0 for r in resp_list) / total_responses
+
+        if mode == 'technical':
+            avg_relevance = sum(r.relevance_score or 0 for r in resp_list) / total_responses
+            avg_accuracy = sum(r.accuracy_score or 0 for r in resp_list) / total_responses
+            overall = round((avg_accuracy + avg_clarity + avg_relevance + (avg_accent or avg_clarity)) / 4)
+            return {
+                "interview_type": mode,
+                "overall_score": overall,
+                "scores": {
+                    "technical": round(avg_accuracy),
+                    "communication": round(avg_clarity),
+                    "accent": round(avg_accent),
+                    "problem_solving": round(avg_relevance),
+                },
+                "question_meta": question_meta,
+                "avg_accent": round(avg_accent),
+            }
+
+        tech_resps = [r for r in resp_list if question_meta[r.question_index]["type"] == 'technical']
+        psych_resps = [r for r in resp_list if question_meta[r.question_index]["type"] == 'psychometric']
+
+        psych_pool = psych_resps if psych_resps else resp_list
+        psych_overall_avg = sum(_resp_avg(r) for r in psych_pool) / len(psych_pool)
+
+        def _layer_score(layer_key):
+            matched = [
+                _resp_avg(r)
+                for r in psych_pool
+                if question_meta[r.question_index]["iceberg_layer"] == layer_key
+            ]
+            if matched:
+                return sum(matched) / len(matched)
+            return psych_overall_avg
+
+        self_image_score = _layer_score('self_image')
+        motives_score = _layer_score('motives')
+        traits_score = _layer_score('traits')
+
+        if mode == 'psychometric':
+            overall = round((self_image_score + motives_score + traits_score) / 3)
+            return {
+                "interview_type": mode,
+                "overall_score": overall,
+                "scores": {
+                    "self_image": round(self_image_score),
+                    "motives": round(motives_score),
+                    "traits": round(traits_score),
+                    "accent": round(avg_accent),
+                },
+                "question_meta": question_meta,
+                "avg_accent": round(avg_accent),
+            }
+
+        # Hybrid: technical_psychometric (70% technical, 30% psychometric)
+        tech_pool = tech_resps if tech_resps else resp_list
+        tech_accuracy = sum(r.accuracy_score or 0 for r in tech_pool) / len(tech_pool)
+        tech_relevance = sum(r.relevance_score or 0 for r in tech_pool) / len(tech_pool)
+        tech_clarity = sum(r.clarity_score or 0 for r in tech_pool) / len(tech_pool)
+        tech_avg = (tech_accuracy + tech_relevance + tech_clarity) / 3.0
+        psych_avg = (self_image_score + motives_score + traits_score) / 3.0
+        overall = round((tech_avg * 0.7) + (psych_avg * 0.3))
+
+        return {
+            "interview_type": mode,
+            "overall_score": overall,
+            "scores": {
+                "technical": round(tech_accuracy),
+                "problem_solving": round(tech_relevance),
+                "self_image": round(self_image_score),
+                "motives": round(motives_score),
+                "traits": round(traits_score),
+                "communication": round(avg_clarity),
+                "accent": round(avg_accent),
+            },
+            "question_meta": question_meta,
+            "avg_accent": round(avg_accent),
+        }
 
 
 

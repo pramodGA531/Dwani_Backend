@@ -72,8 +72,16 @@ class InterviewConsumer(AsyncWebsocketConsumer):
         question_index = data.get('question_index', 1)
         question_text = data.get('question_text', '')
 
-        # Score answer
-        evaluation = await self.evaluate_answer(question_text, answer_text, question_index=max(0, question_index - 1))
+        # Retrieve target_accent
+        target_accent = getattr(self.interview, 'target_accent', None) or (getattr(self.interview.job, 'target_accent', None) if getattr(self.interview, 'job', None) else None) or 'neutral'
+
+        # Score answer (combining interview mode/Iceberg rubric and accent evaluation)
+        evaluation = await self.evaluate_answer(
+            question_text,
+            answer_text,
+            question_index=max(0, question_index - 1),
+            target_accent=target_accent,
+        )
 
         # Persist response
         await self.save_response(question_index, question_text, answer_text, evaluation)
@@ -201,6 +209,9 @@ class InterviewConsumer(AsyncWebsocketConsumer):
             relevance_score=evaluation.get('relevance_score'),
             accuracy_score=evaluation.get('accuracy_score'),
             clarity_score=evaluation.get('clarity_score'),
+            accent_score=evaluation.get('accent_score'),
+            detected_accent=evaluation.get('detected_accent'),
+            accent_feedback=evaluation.get('accent_feedback'),
         )
 
     @sync_to_async
@@ -220,7 +231,7 @@ class InterviewConsumer(AsyncWebsocketConsumer):
         )
 
     @sync_to_async
-    def evaluate_answer(self, question_text, answer_text, question_index=0):
+    def evaluate_answer(self, question_text, answer_text, question_index=0, target_accent='neutral'):
         service = GroqAIService()
         q_type, iceberg_layer = service.get_question_plan(
             getattr(self.interview, 'interview_type', 'technical'),
@@ -232,4 +243,5 @@ class InterviewConsumer(AsyncWebsocketConsumer):
             answer_text,
             question_type=q_type,
             iceberg_layer=iceberg_layer,
+            target_accent=target_accent,
         )
