@@ -5,7 +5,7 @@ from asgiref.sync import sync_to_async
 from django.utils import timezone
 # pyrefly: ignore [missing-import]
 from ai_engine.models import Interview, Response
-from ai_engine.services.groq_service import GroqAIService
+from ai_engine.services.groq_service import GeminiAIService
 
 
 class InterviewConsumer(AsyncWebsocketConsumer):
@@ -216,7 +216,7 @@ class InterviewConsumer(AsyncWebsocketConsumer):
 
     @sync_to_async
     def generate_next_question(self, previous_answer, previous_score, question_index=0):
-        service = GroqAIService()
+        service = GeminiAIService()
         q_type, iceberg_layer = service.get_question_plan(
             getattr(self.interview, 'interview_type', 'technical'),
             question_index,
@@ -232,7 +232,7 @@ class InterviewConsumer(AsyncWebsocketConsumer):
 
     @sync_to_async
     def evaluate_answer(self, question_text, answer_text, question_index=0, target_accent='neutral'):
-        service = GroqAIService()
+        service = GeminiAIService()
         q_type, iceberg_layer = service.get_question_plan(
             getattr(self.interview, 'interview_type', 'technical'),
             question_index,

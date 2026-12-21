@@ -1,12 +1,11 @@
 import json
-from groq import Groq
+import requests
 from decouple import config
 
 
-class GroqAIService:
+class GeminiAIService:
     """
-    AI service powered by Groq (llama3-70b-8192 by default).
-    Drop-in replacement for GeminiExtractionService.
+    AI service powered by Google Gemini (REST API via requests).
     """
 
     ICEBERG_COMPETENCY_LAYERS = [
@@ -84,26 +83,60 @@ class GroqAIService:
         return ("technical", None)
 
     def __init__(self):
-        self.client = Groq(api_key=config('GROQ_API_KEY'))
-        self.model = config('GROQ_MODEL', default='openai/gpt-oss-20b')
+        self.api_key = config('GEMINI_API_KEY', default='') or config('GEMINI_API', default='')
+        raw_model = config('GEMINI_MODEL', default='gemini-flash-latest').strip()
+        self.model = raw_model[7:] if raw_model.startswith('models/') else raw_model
 
     # ------------------------------------------------------------------ #
     # Internal helpers
     # ------------------------------------------------------------------ #
 
+    def _call_gemini(
+        self,
+        prompt: str,
+        system_instruction: str = None,
+        temperature: float = 0.6,
+        response_mime_type: str = None,
+    ) -> str:
+        """Call Google Gemini generateContent REST API and return text."""
+        if not self.api_key:
+            raise ValueError("GEMINI_API_KEY is not configured.")
+
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent?key={self.api_key}"
+        generation_config = {"temperature": temperature}
+        if response_mime_type:
+            generation_config["responseMimeType"] = response_mime_type
+
+        payload = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": generation_config,
+        }
+        if system_instruction:
+            payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
+
+        resp = requests.post(url, json=payload, timeout=(15, 60))
+        resp.raise_for_status()
+        data = resp.json()
+
+        candidates = data.get("candidates") or []
+        if not candidates:
+            raise RuntimeError(f"Gemini returned no candidates: {data}")
+
+        parts = candidates[0].get("content", {}).get("parts", [])
+        text = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
+        if not text:
+            raise RuntimeError(f"Gemini returned empty text: {data}")
+        return text
+
     def _chat_json(self, prompt: str) -> dict:
-        """Call Groq and parse the response as JSON."""
-        response = self.client.chat.completions.create(
-            model=self.model,
-            messages=[
-                {"role": "system", "content": "You must output strictly valid JSON. Do not include any text outside the JSON object. Do not include markdown formatting like ```json."},
-                {"role": "user", "content": prompt}
-            ],
+        """Call Gemini and parse the response as JSON."""
+        raw = self._call_gemini(
+            prompt=prompt,
+            system_instruction="You must output strictly valid JSON. Do not include any text outside the JSON object. Do not include markdown formatting like ```json.",
             temperature=0.3,
-            # Removed response_format to avoid strict 400 errors from Groq API if the model hallucinated syntax
+            response_mime_type="application/json",
         )
-        raw = response.choices[0].message.content.strip()
-        
+
         # Clean up common markdown formatting if the LLM ignored instructions
         if raw.startswith("```json"):
             raw = raw[7:]
@@ -111,17 +144,12 @@ class GroqAIService:
             raw = raw[3:]
         if raw.endswith("```"):
             raw = raw[:-3]
-            
+
         return json.loads(raw.strip())
 
     def _chat_text(self, prompt: str, temperature: float = 0.6) -> str:
-        """Call Groq and return plain text."""
-        response = self.client.chat.completions.create(
-            model=self.model,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=temperature,
-        )
-        return response.choices[0].message.content.strip()
+        """Call Gemini and return plain text."""
+        return self._call_gemini(prompt=prompt, temperature=temperature)
 
     # ------------------------------------------------------------------ #
     # Public methods
@@ -181,10 +209,10 @@ Return ONLY a valid JSON object with this structure:
 }}
 """
         try:
-            print("DEBUG: Calling Groq service (process_screening)...")
+            print("DEBUG: Calling Gemini service (process_screening)...")
             return self._chat_json(prompt)
         except Exception as e:
-            print(f"Groq Error (process_screening): {e}")
+            print(f"Gemini Error (process_screening): {e}")
             return {
                 "error": str(e),
                 "job_config": {"title": "Extraction Failed", "department": "N/A", "skills": []},
@@ -274,7 +302,7 @@ Return ONLY a JSON object with this exact structure:
                 res['accent_feedback'] = "Clear pronunciation and delivery."
             return res
         except Exception as e:
-            print(f"Groq Error (evaluate_answer): {e}")
+            print(f"Gemini Error (evaluate_answer): {e}")
             return {
                 "relevance_score": 50,
                 "accuracy_score": 50,
@@ -404,7 +432,7 @@ Instruction:
         try:
             return self._chat_text(prompt, temperature=0.85)
         except Exception as e:
-            print(f"Groq Error (generate_next_question): {e}")
+            print(f"Gemini Error (generate_next_question): {e}")
             if question_type == 'psychometric':
                 if mode == 'technical_psychometric':
                     return "If you discovered a critical bug in a production branch right before a release, how would you handle it and communicate with your team?"
@@ -597,5 +625,6 @@ Return ONLY a JSON object:
 
 
 
-# Backwards-compatible alias so existing imports keep working
-GeminiExtractionService = GroqAIService
+# Backwards-compatible aliases so existing imports keep working
+GeminiExtractionService = GeminiAIService
+GroqAIService = GeminiAIService

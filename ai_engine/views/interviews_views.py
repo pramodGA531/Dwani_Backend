@@ -100,9 +100,9 @@ class InviteCandidateView(APIView):
         start_date = request.data.get('start_date')
         start_time = request.data.get('start_time')
 
-        from ai_engine.services.groq_service import GroqAIService
+        from ai_engine.services.groq_service import GeminiAIService
         raw_interview_type = request.data.get('interview_type', 'technical')
-        interview_type = GroqAIService.normalize_interview_type(raw_interview_type)
+        interview_type = GeminiAIService.normalize_interview_type(raw_interview_type)
         config_data = request.data.get('config') if isinstance(request.data.get('config'), dict) else {}
         target_accent = (
             request.data.get('target_accent')
@@ -285,8 +285,8 @@ class ValidateSessionView(APIView):
             # Try to extract name if not already set
             if not interview.candidate_name and interview.resume_text:
                 try:
-                    from ai_engine.services.groq_service import GroqAIService
-                    ai_service = GroqAIService()
+                    from ai_engine.services.groq_service import GeminiAIService
+                    ai_service = GeminiAIService()
                     jd_text = interview.job.description if interview.job else ""
                     screening_data = ai_service.process_screening(jd_text, interview.resume_text)
                     extracted_name = screening_data.get('candidate_details', {}).get('name')
@@ -312,7 +312,7 @@ class ValidateSessionView(APIView):
         except Interview.DoesNotExist:
             return Response({"error": "Invalid session token"}, status=status.HTTP_404_NOT_FOUND)
 
-from ai_engine.services.groq_service import GroqAIService
+from ai_engine.services.groq_service import GeminiAIService
 from ai_engine.models import Interview, Response as InterviewResponse
 
 class StartInterviewView(APIView):
@@ -338,7 +338,7 @@ class StartInterviewView(APIView):
                 except Exception as e:
                     print(f"[NOTIFICATION ERROR] Failed to create interview started notification: {e}")
 
-            ai_service = GroqAIService()
+            ai_service = GeminiAIService()
 
             # 1. Extract candidate name from resume if not already set
             if not interview.candidate_name and interview.resume_text:
@@ -402,9 +402,9 @@ class StartInterviewView(APIView):
 def generate_interview_report(interview):
     try:
         from ai_engine.models import Report
-        from ai_engine.services.groq_service import GroqAIService
+        from ai_engine.services.groq_service import GeminiAIService
         
-        ai_service = GroqAIService()
+        ai_service = GeminiAIService()
         responses = list(InterviewResponse.objects.filter(interview=interview).order_by('question_index'))
         score_summary = ai_service.compute_report_scores(interview, responses, fallback_overall=0)
         q_meta = score_summary.get("question_meta", {})
@@ -521,7 +521,7 @@ class SubmitAnswerView(APIView):
                 else:
                     return Response({"error": "Session token or authentication required"}, status=status.HTTP_401_UNAUTHORIZED)
             
-            ai_service = GroqAIService()
+            ai_service = GeminiAIService()
 
             import concurrent.futures
 
@@ -1025,9 +1025,9 @@ class ReportsView(APIView):
                             interview__job__recruiter=user
                         )
                 
-                from ai_engine.services.groq_service import GroqAIService
+                from ai_engine.services.groq_service import GeminiAIService
                 responses = list(InterviewResponse.objects.filter(interview=report.interview).order_by('question_index'))
-                score_summary = GroqAIService.compute_report_scores(
+                score_summary = GeminiAIService.compute_report_scores(
                     report.interview,
                     responses,
                     fallback_overall=report.overall_score or 80.0,
@@ -1153,12 +1153,12 @@ class ReportsView(APIView):
             paginator = StandardResultsSetPagination()
             paginated_reports = paginator.paginate_queryset(reports, request)
             
-            from ai_engine.services.groq_service import GroqAIService
+            from ai_engine.services.groq_service import GeminiAIService
             reports_list = []
             for r in paginated_reports:
                 # Calculate mode-aware mathematical average instead of using AI overall score
                 responses = list(r.interview.responses.all())
-                score_summary = GroqAIService.compute_report_scores(
+                score_summary = GeminiAIService.compute_report_scores(
                     r.interview,
                     responses,
                     fallback_overall=r.overall_score or 0,
