@@ -1,3 +1,5 @@
+import os
+from email.mime.image import MIMEImage
 from celery import shared_task
 from django.core.mail import EmailMultiAlternatives
 from django.template.loader import render_to_string
@@ -30,7 +32,16 @@ def send_email_task(subject, template_name, context, recipient_list, plain_text=
                 "X-Mailer": "DwaniAI Hiring Platform",
             }
         )
+        email.mixed_subtype = 'related'
         email.attach_alternative(html_content, "text/html")
+
+        logo_path = os.path.join(settings.BASE_DIR, 'templates', 'emails', 'dwani_logo.png')
+        if os.path.exists(logo_path):
+            with open(logo_path, 'rb') as f:
+                logo_img = MIMEImage(f.read())
+                logo_img.add_header('Content-ID', '<dwani_logo>')
+                logo_img.add_header('Content-Disposition', 'inline', filename='dwani_logo.png')
+                email.attach(logo_img)
 
         # Always print credentials to server log as a fallback
         if 'temp_password' in context and context['temp_password']:
